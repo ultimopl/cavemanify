@@ -6,3 +6,5 @@ __pycache__/
 *.jsonl
 *.tmp
 _sweep_tmp*
+adapters/
+data/
