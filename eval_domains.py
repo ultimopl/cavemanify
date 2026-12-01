@@ -147,7 +147,7 @@ def ask(port: str, prompt: str):
     return d, time.time() - t0
 
 
-def grade(task, text: str) -> bool:
+def grade(task, text: str, tool_calls=None) -> bool:
     chk = task["check"]
     if chk == "int":
         m = re.findall(r"FINAL:\s*(-?\d+)", text, re.I)
@@ -174,12 +174,28 @@ def grade(task, text: str) -> bool:
         finally:
             Path(p).unlink(missing_ok=True)
     if chk == "agent":
+        # 1) Native OpenAI / llama.cpp structured tool_calls
+        if tool_calls:
+            used = set()
+            for tc in tool_calls:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    args_raw = fn.get("arguments", "{}")
+                    if isinstance(args_raw, str):
+                        try:
+                            json.loads(args_raw)
+                        except Exception:
+                            continue
+                    used.add(fn["name"])
+            if task["need_tools"].issubset(used):
+                return True
+        # 2) Plain-text JSON array fallback in message.content
         m = re.findall(r"\[.*\]", text, re.S)
         for cand in reversed(m):
             try:
                 arr = json.loads(cand)
-                if isinstance(arr, list) and arr and all(isinstance(x, dict) and "tool" in x and "args" in x for x in arr):
-                    used = {x["tool"] for x in arr}
+                if isinstance(arr, list) and arr and all(isinstance(x, dict) and ("tool" in x or "name" in x) for x in arr):
+                    used = {x.get("tool") or x.get("name") for x in arr}
                     if task["need_tools"].issubset(used):
                         return True
             except Exception:
@@ -204,10 +220,12 @@ def main():
         tim = d.get("timings", {})
         ans = msg.get("content") or ""
         reas = msg.get("reasoning_content") or ""
-        ok = grade(t, ans)
+        tcs = msg.get("tool_calls") or []
+        ok = grade(t, ans, tool_calls=tcs)
         row = {
             "id": t["id"], "domain": t["domain"], "pass": ok,
             "wall_s": round(wall, 1),
+            "n_tool_calls": len(tcs),
             "gen_tok": tim.get("predicted_n", 0),
             "tg_tps": round(tim.get("predicted_per_second", 0), 1),
             "reason_chars": len(reas),
