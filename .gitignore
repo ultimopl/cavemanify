@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+*.gguf
+*.safetensors
+*.jsonl
+*.tmp
+_sweep_tmp*
