@@ -42,6 +42,75 @@ FILLER_PATTERNS = [
     re.compile(r"^\s*(?:wait|hold on|hmm+|uh+|let me (?:double[- ]?check|re-?check|verify|check again|think again|re-?read)|actually,?\s+(?:wait|let me)|just to be sure|to double[- ]?check|let's double[- ]?check|let's verify|sanity check)", re.I),
 ]
 
+CHATTY_PROSE_RE = re.compile(
+    r"\b(?:okay,|alright,|the user asked|i need to|let me|i think|i recall|i should|we need to|let's check|double[- ]?check|hmm+)\b",
+    re.I,
+)
+
+
+def is_caveman_terse(terse_cot: str, orig_cot: str) -> bool:
+    """Verify that a rewritten CoT actually uses terse caveman-style phrasing (no chatty filler, genuinely compressed)."""
+    t = terse_cot.strip()
+    if not t or len(t) < 10:
+        return False
+    if len(t) >= len(orig_cot) * 0.92:
+        return False
+    if CHATTY_PROSE_RE.search(t):
+        return False
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    avg_words = sum(len(ln.split()) for ln in lines) / max(len(lines), 1)
+    return avg_words <= 18.0
+
+
+def terse_rewrite_cot(
+    api_base: str,
+    model: str,
+    task: dict,
+    prompt_prefix: str,
+    pruned_cot: str,
+    pruned_ans: str,
+    think_open: str,
+    think_close: str,
+    answer_max_tokens: int = 640,
+) -> tuple[str, str, bool]:
+    """Rewrite pruned CoT into telegraphic caveman-style notes and verify via frozen-KV answer check."""
+    if len(pruned_cot.strip()) < 30:
+        return pruned_cot, pruned_ans, False
+    rewrite_prompt = (
+        "Compress the reasoning below into ultra-terse caveman-style telegraphic notes.\n"
+        "Rules:\n"
+        "- Drop all filler, greetings, and first-person narration (NO 'Okay', 'I need to', 'Let me', 'Wait').\n"
+        "- Use short lines with symbols, equations, arrows (->), or terse key phrases only.\n"
+        "- Keep every number, formula, or logical fact needed to reach the answer.\n"
+        "- Output ONLY the compressed notes, nothing else.\n\n"
+        f"Reasoning:\n{pruned_cot}"
+    )
+    try:
+        _, cand, _ = chat_complete(
+            api_base, model, rewrite_prompt, max_tokens=max(128, len(pruned_cot) // 2), temperature=0.0,
+            think_open=think_open, think_close=think_close, timeout=90,
+        )
+    except Exception:
+        return pruned_cot, pruned_ans, False
+
+    cand = re.sub(r"^\s*<br\s*/?>\s*", "", cand, flags=re.I)
+    cand = re.sub(r"\s*<br\s*/?>\s*$", "", cand, flags=re.I)
+    cand = cand.strip().strip("`").strip()
+    if not is_caveman_terse(cand, pruned_cot):
+        return pruned_cot, pruned_ans, False
+
+    ans_budget = 896 if task["verifier"] in ("python", "c") else answer_max_tokens
+    try:
+        ans, _ = complete_from_pruned_cot(
+            api_base, model, prompt_prefix, cand, think_open, think_close, max_tokens=ans_budget
+        )
+    except Exception:
+        return pruned_cot, pruned_ans, False
+
+    if verify_answer(task, ans):
+        return cand, ans, True
+    return pruned_cot, pruned_ans, False
+
 # Built-in verifiable Python & C coding prompts (disjoint from eval_code_langs.py)
 BUILTIN_CODE_TASKS = [
     {
@@ -523,6 +592,7 @@ def main():
     ap.add_argument("--max-ablation-calls", type=int, default=10, help="Max sentence-ablation checks per prompt")
     ap.add_argument("--min-keep-ratio", type=float, default=0.25, help="Min fraction of original CoT chars to preserve")
     ap.add_argument("--min-keep-sents", type=int, default=2, help="Min sentences to keep in pruned CoT")
+    ap.add_argument("--terse-rewrite", action="store_true", help="Rewrite pruned CoT into verified caveman-terse telegraphic notes")
     ap.add_argument("--think-open", default="<think>", help="Opening reasoning tag")
     ap.add_argument("--think-close", default="</think>", help="Closing reasoning tag")
     ap.add_argument("--prompt-template", default="", help="Optional fallback raw template with {prompt}")
@@ -612,6 +682,19 @@ def main():
             min_keep_sents=args.min_keep_sents,
         )
 
+        terse_ok = False
+        if args.terse_rewrite:
+            pruned_cot, pruned_ans, terse_ok = terse_rewrite_cot(
+                args.api_base,
+                args.model,
+                task,
+                prompt_prefix,
+                pruned_cot,
+                pruned_ans,
+                args.think_open,
+                args.think_close,
+            )
+
         orig_c = len(shortest_cot)
         pruned_c = len(pruned_cot)
         total_orig_chars += orig_c
@@ -628,6 +711,7 @@ def main():
             ],
             "orig_cot_chars": orig_c,
             "pruned_cot_chars": pruned_c,
+            "terse_verified": terse_ok,
         }
         with sft_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(sft_row, ensure_ascii=False) + "\n")
@@ -666,7 +750,7 @@ def main():
             f.write(json.dumps(rec) + "\n")
         print(
             f"  [{idx:3d}/{len(tasks)}] {tid:22s} | CoT {orig_c:4d} -> {pruned_c:4d}c (-{red_pct:4.1f}%, -{dropped} sents, {ab_calls} calls)"
-            f"{' +DPO' if made_dpo else ''} | {rec['wall_s']}s",
+            f"{' +TERSE' if terse_ok else ''}{' +DPO' if made_dpo else ''} | {rec['wall_s']}s",
             flush=True,
         )
 
