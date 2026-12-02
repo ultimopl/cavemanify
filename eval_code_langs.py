@@ -276,9 +276,10 @@ assert find_sprites(["...", "..."]) == []
 ]
 
 
-def ask(port: str, prompt: str):
+def ask(port: str, prompt_or_msgs):
+    msgs = [{"role": "user", "content": prompt_or_msgs}] if isinstance(prompt_or_msgs, str) else prompt_or_msgs
     body = json.dumps({
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": msgs,
         "max_tokens": 4096,
         "temperature": 0.0,
     }).encode()
@@ -347,29 +348,65 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default="8099")
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--retries", type=int, default=0, help="Compiler/test error feedback retries on failure")
     args = ap.parse_args()
 
     ask(args.port, "Say hi.")
     rows = []
     for t in TASKS:
-        d, wall = ask(args.port, t["prompt"])
-        msg = (d.get("choices") or [{}])[0].get("message", {})
-        tim = d.get("timings", {})
-        ans = msg.get("content") or ""
-        reas = msg.get("reasoning_content") or ""
-        ok, note = grade(t, ans)
+        msgs = [{"role": "user", "content": t["prompt"]}]
+        total_wall = 0.0
+        total_tok = 0
+        total_reas = 0
+        last_tg = 0.0
+        ok = False
+        note = ""
+        ans = ""
+        attempts = 0
+        for attempt in range(args.retries + 1):
+            attempts = attempt + 1
+            d, wall = ask(args.port, msgs)
+            msg = (d.get("choices") or [{}])[0].get("message", {})
+            tim = d.get("timings", {})
+            ans = msg.get("content") or ""
+            reas = msg.get("reasoning_content") or ""
+            total_wall += wall
+            total_tok += tim.get("predicted_n", 0)
+            total_reas += len(reas)
+            last_tg = tim.get("predicted_per_second", 0)
+            ok, note = grade(t, ans)
+            if ok or attempt >= args.retries:
+                break
+            prev_code = extract_code(ans)
+            if prev_code:
+                msgs.append({"role": "assistant", "content": prev_code})
+                msgs.append({
+                    "role": "user",
+                    "content": (
+                        f"Your code failed with:\n{note}\n\n"
+                        f"Fix the error and output ONLY the complete corrected code."
+                    ),
+                })
+            else:
+                msgs.append({
+                    "role": "user",
+                    "content": (
+                        f"You did not output code (ran out of tokens thinking). "
+                        f"Keep reasoning brief and output ONLY the complete working code."
+                    ),
+                })
         row = {
             "id": t["id"],
             "group": "c" if t["lang"] == "c" else ("raylib" if t["lang"].startswith("raylib") else "python"),
-            "pass": ok, "note": note,
-            "wall_s": round(wall, 1),
-            "gen_tok": tim.get("predicted_n", 0),
-            "tg_tps": round(tim.get("predicted_per_second", 0), 1),
-            "reason_chars": len(reas),
+            "pass": ok, "note": note, "attempts": attempts,
+            "wall_s": round(total_wall, 1),
+            "gen_tok": total_tok,
+            "tg_tps": round(last_tg, 1),
+            "reason_chars": total_reas,
             "ans_chars": len(ans),
         }
         rows.append(row)
-        print(f"{row['id']:12s} pass={str(ok):5s} wall={row['wall_s']:5.1f}s tok={row['gen_tok']:4d} reas_c={row['reason_chars']:5d} tg={row['tg_tps']:4.1f}  {note}", flush=True)
+        print(f"{row['id']:12s} pass={str(ok):5s} att={attempts} wall={row['wall_s']:5.1f}s tok={row['gen_tok']:4d} reas_c={row['reason_chars']:5d} tg={row['tg_tps']:4.1f}  {note}", flush=True)
 
     args.out.write_text(json.dumps(rows, indent=2), encoding="utf-8")
 

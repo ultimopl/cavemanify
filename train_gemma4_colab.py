@@ -14,6 +14,10 @@ import time
 from pathlib import Path
 
 import torch
+try:
+    import unsloth  # noqa: F401 - apply Unsloth patches before transformers/peft
+except ImportError:
+    pass
 from torch.utils.data import Dataset, DataLoader
 from transformers import (
     AutoModelForCausalLM,
