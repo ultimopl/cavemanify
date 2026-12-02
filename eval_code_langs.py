@@ -276,19 +276,20 @@ assert find_sprites(["...", "..."]) == []
 ]
 
 
-def ask(port: str, prompt_or_msgs):
+def ask(port: str, prompt_or_msgs, host: str = "127.0.0.1", model: str = "local", timeout: int = 300):
     msgs = [{"role": "user", "content": prompt_or_msgs}] if isinstance(prompt_or_msgs, str) else prompt_or_msgs
     body = json.dumps({
+        "model": model,
         "messages": msgs,
         "max_tokens": 4096,
         "temperature": 0.0,
     }).encode()
     req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/v1/chat/completions",
+        f"http://{host}:{port}/v1/chat/completions",
         body, {"Content-Type": "application/json"},
     )
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=300) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.load(r)
     return d, time.time() - t0
 
@@ -346,12 +347,16 @@ def grade(task, text: str) -> tuple[bool, str]:
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", default="8099")
+    ap.add_argument("--model", default="local")
+    ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--retries", type=int, default=0, help="Compiler/test error feedback retries on failure")
     args = ap.parse_args()
 
-    ask(args.port, "Say hi.")
+    if args.model != "rightnow-mini-deep":
+        ask(args.port, "Say hi.", host=args.host, model=args.model, timeout=args.timeout)
     rows = []
     for t in TASKS:
         msgs = [{"role": "user", "content": t["prompt"]}]
@@ -363,15 +368,18 @@ def main():
         note = ""
         ans = ""
         attempts = 0
+        deep_meta = None
         for attempt in range(args.retries + 1):
             attempts = attempt + 1
-            d, wall = ask(args.port, msgs)
+            d, wall = ask(args.port, msgs, host=args.host, model=args.model, timeout=args.timeout)
+            if "deep" in d:
+                deep_meta = d["deep"]
             msg = (d.get("choices") or [{}])[0].get("message", {})
             tim = d.get("timings", {})
             ans = msg.get("content") or ""
             reas = msg.get("reasoning_content") or ""
             total_wall += wall
-            total_tok += tim.get("predicted_n", 0)
+            total_tok += tim.get("predicted_n", 0) or (deep_meta.get("completion_tokens_all", 0) if deep_meta else 0)
             total_reas += len(reas)
             last_tg = tim.get("predicted_per_second", 0)
             ok, note = grade(t, ans)
@@ -405,6 +413,8 @@ def main():
             "reason_chars": total_reas,
             "ans_chars": len(ans),
         }
+        if deep_meta is not None:
+            row["deep"] = deep_meta
         rows.append(row)
         print(f"{row['id']:12s} pass={str(ok):5s} att={attempts} wall={row['wall_s']:5.1f}s tok={row['gen_tok']:4d} reas_c={row['reason_chars']:5d} tg={row['tg_tps']:4.1f}  {note}", flush=True)
 
