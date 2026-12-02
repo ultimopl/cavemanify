@@ -42,6 +42,15 @@ FILLER_PATTERNS = [
     re.compile(r"^\s*(?:wait|hold on|hmm+|uh+|let me (?:double[- ]?check|re-?check|verify|check again|think again|re-?read)|actually,?\s+(?:wait|let me)|just to be sure|to double[- ]?check|let's double[- ]?check|let's verify|sanity check)", re.I),
 ]
 
+CAVEMAN_SKILL_SYSTEM_PROMPT = (
+    "Respond and think terse like smart caveman. All technical substance stay. Only fluff die.\n"
+    "Rules:\n"
+    "- Answer first, then brief reason. Kill ceremony: no greetings, hedging, pleasantries, recap, or 'Sure!'/'Let me'/'I need to'/'Wait'.\n"
+    "- Short words. Fragments fine. Drop optional articles (a/an/the) when clear. NEVER drop not/never/no/only/except.\n"
+    "- Keep code blocks, numbers, formulas, paths, and final answer format 100% verbatim.\n"
+    "- Inside <think>, use ultra-terse telegraphic steps only. Never perform caveman ('me think', 'Caveman:')."
+)
+
 CHATTY_PROSE_RE = re.compile(
     r"\b(?:okay,|alright,|the user asked|i need to|let me|i think|i recall|i should|we need to|let's check|double[- ]?check|hmm+)\b",
     re.I,
@@ -62,6 +71,22 @@ def is_caveman_terse(terse_cot: str, orig_cot: str) -> bool:
     return avg_words <= 18.0
 
 
+def verify_caveman_style_llm(api_base: str, model: str, cand_cot: str, think_open: str, think_close: str) -> bool:
+    """Use the local model itself to verify that cand_cot has NO chatty prose/filler (caveman-terse)."""
+    judge_prompt = (
+        "Does the text below contain chatty filler, greetings, or conversational first-person narration "
+        "(such as 'Okay', 'Let me', 'I need to', 'I think', 'Wait')?\n"
+        "Answer ONLY 'YES' or 'NO'.\n\n"
+        f"Text:\n{cand_cot}"
+    )
+    try:
+        prefix = render_prompt_prefix(api_base, judge_prompt)
+        out, _ = complete_from_pruned_cot(api_base, model, prefix, "", think_open, think_close, max_tokens=8, timeout=30)
+        return out.strip().upper().startswith("NO")
+    except Exception:
+        return True  # fall back to heuristic check if judge call fails
+
+
 def terse_rewrite_cot(
     api_base: str,
     model: str,
@@ -72,43 +97,59 @@ def terse_rewrite_cot(
     think_open: str,
     think_close: str,
     answer_max_tokens: int = 640,
+    llm_style_check: bool = True,
 ) -> tuple[str, str, bool]:
-    """Rewrite pruned CoT into telegraphic caveman-style notes and verify via frozen-KV answer check."""
-    if len(pruned_cot.strip()) < 30:
+    """Rewrite pruned CoT into telegraphic caveman-style notes and verify via local LLM style check + frozen-KV answer check."""
+    if len(pruned_cot.strip()) < 25:
         return pruned_cot, pruned_ans, False
     rewrite_prompt = (
         "Compress the reasoning below into ultra-terse caveman-style telegraphic notes.\n"
         "Rules:\n"
-        "- Drop all filler, greetings, and first-person narration (NO 'Okay', 'I need to', 'Let me', 'Wait').\n"
+        "- Drop ALL filler, greetings, and first-person narration (NO 'Okay', 'I need to', 'Let me', 'Wait', 'We are given').\n"
         "- Use short lines with symbols, equations, arrows (->), or terse key phrases only.\n"
         "- Keep every number, formula, or logical fact needed to reach the answer.\n"
-        "- Output ONLY the compressed notes, nothing else.\n\n"
+        "- Output ONLY the compressed notes, no HTML tags, no extra commentary.\n\n"
         f"Reasoning:\n{pruned_cot}"
     )
-    try:
-        _, cand, _ = chat_complete(
-            api_base, model, rewrite_prompt, max_tokens=max(128, len(pruned_cot) // 2), temperature=0.0,
-            think_open=think_open, think_close=think_close, timeout=90,
-        )
-    except Exception:
-        return pruned_cot, pruned_ans, False
-
-    cand = re.sub(r"^\s*<br\s*/?>\s*", "", cand, flags=re.I)
-    cand = re.sub(r"\s*<br\s*/?>\s*$", "", cand, flags=re.I)
-    cand = cand.strip().strip("`").strip()
-    if not is_caveman_terse(cand, pruned_cot):
-        return pruned_cot, pruned_ans, False
-
     ans_budget = 896 if task["verifier"] in ("python", "c") else answer_max_tokens
-    try:
-        ans, _ = complete_from_pruned_cot(
-            api_base, model, prompt_prefix, cand, think_open, think_close, max_tokens=ans_budget
-        )
-    except Exception:
-        return pruned_cot, pruned_ans, False
+    rw_prefix = render_prompt_prefix(api_base, rewrite_prompt)
+    for temp in (0.0, 0.4):
+        try:
+            if rw_prefix.rstrip().endswith(think_open):
+                sep = "" if rw_prefix.endswith("\n") else "\n"
+                full_rw = f"{rw_prefix}{sep}{think_close}\n"
+            else:
+                full_rw = f"{rw_prefix}{think_open}\n{think_close}\n"
+            d = http_post(
+                f"{api_base}/v1/completions",
+                {
+                    "model": model,
+                    "prompt": full_rw,
+                    "max_tokens": max(128, len(pruned_cot) // 2 + 64),
+                    "temperature": temp,
+                    "cache_prompt": True,
+                },
+                timeout=90,
+            )
+            cand = (d.get("choices") or [{}])[0].get("text") or ""
+        except Exception:
+            continue
 
-    if verify_answer(task, ans):
-        return cand, ans, True
+        cand = re.sub(r"^\s*<br\s*/?>\s*", "", cand, flags=re.I)
+        cand = re.sub(r"\s*<br\s*/?>\s*$", "", cand, flags=re.I)
+        cand = cand.strip().strip("`").strip()
+        if not is_caveman_terse(cand, pruned_cot):
+            continue
+        if llm_style_check and not verify_caveman_style_llm(api_base, model, cand, think_open, think_close):
+            continue
+        try:
+            ans, _ = complete_from_pruned_cot(
+                api_base, model, prompt_prefix, cand, think_open, think_close, max_tokens=ans_budget
+            )
+        except Exception:
+            continue
+        if verify_answer(task, ans):
+            return cand, ans, True
     return pruned_cot, pruned_ans, False
 
 # Built-in verifiable Python & C coding prompts (disjoint from eval_code_langs.py)
@@ -392,12 +433,17 @@ def chat_complete(
     think_open: str,
     think_close: str,
     timeout: int = 180,
+    system_prompt: str = "",
 ) -> tuple[str, str, int]:
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
     d = http_post(
         f"{api_base}/v1/chat/completions",
         {
             "model": model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "cache_prompt": True,
@@ -593,6 +639,8 @@ def main():
     ap.add_argument("--min-keep-ratio", type=float, default=0.25, help="Min fraction of original CoT chars to preserve")
     ap.add_argument("--min-keep-sents", type=int, default=2, help="Min sentences to keep in pruned CoT")
     ap.add_argument("--terse-rewrite", action="store_true", help="Rewrite pruned CoT into verified caveman-terse telegraphic notes")
+    ap.add_argument("--require-terse", action="store_true", help="Only write SFT/DPO rows that pass caveman-terse verification")
+    ap.add_argument("--caveman-skill", action="store_true", help="Context distillation: inject JuliusBrussee/caveman skill system prompt during rollout, then strip it from SFT/DPO")
     ap.add_argument("--think-open", default="<think>", help="Opening reasoning tag")
     ap.add_argument("--think-close", default="</think>", help="Closing reasoning tag")
     ap.add_argument("--prompt-template", default="", help="Optional fallback raw template with {prompt}")
@@ -639,11 +687,13 @@ def main():
         correct_traces: list[tuple[str, str, int]] = []  # (cot, answer, tok)
 
         # Stage 1: Best-of-k cached-KV rollout
+        sys_prompt = CAVEMAN_SKILL_SYSTEM_PROMPT if args.caveman_skill else ""
         for att in range(args.k):
             temp = 0.0 if att == 0 else 0.7
             try:
                 cot, ans, tok = chat_complete(
-                    args.api_base, args.model, task["prompt"], args.max_tokens, temp, args.think_open, args.think_close
+                    args.api_base, args.model, task["prompt"], args.max_tokens, temp,
+                    args.think_open, args.think_close, system_prompt=sys_prompt,
                 )
             except Exception as e:
                 print(f"  [{idx}/{len(tasks)}] {tid} att={att+1} ERR: {e}", flush=True)
@@ -694,6 +744,12 @@ def main():
                 args.think_open,
                 args.think_close,
             )
+            if args.require_terse and not terse_ok:
+                rec = {"id": tid, "verifier": task["verifier"], "solved": True, "terse_verified": False, "wall_s": round(time.time() - pt0, 2)}
+                with log_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+                print(f"  [{idx:3d}/{len(tasks)}] {tid:22s} | SKIPPED (failed caveman-terse check) | {rec['wall_s']}s", flush=True)
+                continue
 
         orig_c = len(shortest_cot)
         pruned_c = len(pruned_cot)

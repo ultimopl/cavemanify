@@ -17,6 +17,15 @@ from pathlib import Path
 CACHE_DIR = Path("/tmp/bench_cache")
 STEM_CATS = ["biology", "chemistry", "computer science", "engineering", "math", "physics"]
 
+CAVEMAN_SKILL_SYSTEM_PROMPT = (
+    "Respond and think terse like smart caveman. All technical substance stay. Only fluff die.\n"
+    "Rules:\n"
+    "- Answer first, then brief reason. Kill ceremony: no greetings, hedging, pleasantries, recap, or 'Sure!'/'Let me'/'I need to'/'Wait'.\n"
+    "- Short words. Fragments fine. Drop optional articles (a/an/the) when clear. NEVER drop not/never/no/only/except.\n"
+    "- Keep code blocks, numbers, formulas, paths, and final answer format 100% verbatim.\n"
+    "- Inside <think>, use ultra-terse telegraphic steps only. Never perform caveman ('me think', 'Caveman:')."
+)
+
 
 def fetch_hf_rows(dataset: str, config: str, split: str, offset: int, length: int, where: str | None = None) -> list[dict]:
     if where:
@@ -75,12 +84,16 @@ def load_mmlu_pro_stem(n: int) -> list[dict]:
     return rows[:n]
 
 
-def ask(url: str, prompt: str, max_tokens: int = 2048, timeout: int = 180) -> tuple[str, str, int, float, float]:
+def ask(url: str, prompt: str, max_tokens: int = 2048, timeout: int = 180, system_prompt: str = "", temperature: float = 0.0) -> tuple[str, str, int, float, float]:
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
     body = json.dumps({
         "model": "local",
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": max_tokens,
-        "temperature": 0.0,
+        "temperature": temperature,
     }).encode()
     req = urllib.request.Request(f"{url}/v1/chat/completions", body, {"Content-Type": "application/json"})
     t0 = time.time()
@@ -136,43 +149,64 @@ def extract_choice(text: str, n_opts: int) -> str:
     return ms[-1].upper() if ms else ""
 
 
-def run_gsm8k(url: str, n: int) -> dict:
+def run_gsm8k(url: str, n: int, system_prompt: str = "", retries: int = 0) -> dict:
     rows = load_gsm8k(n)
     correct = 0
+    pass1 = 0
     total_wall = 0.0
     total_tok = 0
     items = []
-    print(f"=== GSM8K (n={len(rows)}) ===", flush=True)
+    print(f"=== GSM8K (n={len(rows)}, retries={retries}, caveman_sys={bool(system_prompt)}) ===", flush=True)
     for i, r in enumerate(rows, 1):
         gold = parse_gsm8k_gold(r["answer"])
         prompt = (
             f"{r['question']}\n\n"
             "Solve step by step concisely and end with a single line: #### <number>"
         )
-        ans, reas, tok, tps, dt = ask(url, prompt)
-        pred = extract_gsm8k_pred(ans if ans.strip() else reas)
-        ok = num_equal(pred, gold)
+        ok = False
+        first_ok = False
+        item_tok = 0
+        item_wall = 0.0
+        pred = ""
+        reas = ""
+        tps = 0.0
+        attempts = 0
+        for att in range(retries + 1):
+            attempts += 1
+            temp = 0.0 if att == 0 else 0.7
+            ans, reas, tok, tps, dt = ask(url, prompt, system_prompt=system_prompt, temperature=temp)
+            pred = extract_gsm8k_pred(ans if ans.strip() else reas)
+            item_tok += tok
+            item_wall += dt
+            if num_equal(pred, gold):
+                ok = True
+                if att == 0:
+                    first_ok = True
+                break
+        pass1 += int(first_ok)
         correct += int(ok)
-        total_wall += dt
-        total_tok += tok
-        items.append({"idx": i, "gold": gold, "pred": pred, "ok": ok, "tok": tok, "tps": round(tps, 1), "wall_s": round(dt, 2), "reas_c": len(reas)})
+        total_wall += item_wall
+        total_tok += item_tok
+        items.append({"idx": i, "gold": gold, "pred": pred, "ok": ok, "pass1": first_ok, "attempts": attempts, "tok": item_tok, "tps": round(tps, 1), "wall_s": round(item_wall, 2), "reas_c": len(reas)})
         if i % 10 == 0 or i == len(rows):
-            print(f"  [GSM8K] {i:3d}/{len(rows)} | acc={correct}/{i} ({correct/i*100:.1f}%) | wall={total_wall:.1f}s | last={tps:.1f} t/s", flush=True)
+            print(f"  [GSM8K] {i:3d}/{len(rows)} | pass@1={pass1}/{i} ({pass1/i*100:.1f}%) | retry={correct}/{i} ({correct/i*100:.1f}%) | wall={total_wall:.1f}s | last={tps:.1f} t/s", flush=True)
     return {
-        "n": len(rows), "correct": correct, "acc": round(correct / len(rows) * 100, 2),
+        "n": len(rows), "pass1": pass1, "pass1_acc": round(pass1 / len(rows) * 100, 2),
+        "correct": correct, "acc": round(correct / len(rows) * 100, 2),
         "wall_s": round(total_wall, 1), "total_tok": total_tok,
         "avg_tps": round(total_tok / max(total_wall, 1e-6), 1), "items": items,
     }
 
 
-def run_mmlu_pro_stem(url: str, n: int) -> dict:
+def run_mmlu_pro_stem(url: str, n: int, system_prompt: str = "", retries: int = 0) -> dict:
     rows = load_mmlu_pro_stem(n)
     correct = 0
+    pass1 = 0
     total_wall = 0.0
     total_tok = 0
     by_cat = {}
     items = []
-    print(f"=== MMLU-Pro STEM (n={len(rows)}) ===", flush=True)
+    print(f"=== MMLU-Pro STEM (n={len(rows)}, retries={retries}, caveman_sys={bool(system_prompt)}) ===", flush=True)
     for i, r in enumerate(rows, 1):
         opts = r["options"]
         letters = "ABCDEFGHIJ"[:len(opts)]
@@ -183,21 +217,40 @@ def run_mmlu_pro_stem(url: str, n: int) -> dict:
             "Think concisely and end with: Answer: <letter>"
         )
         gold = r["answer"].strip().upper()
-        ans, reas, tok, tps, dt = ask(url, prompt)
-        pred = extract_choice(ans if ans.strip() else reas, len(opts))
-        ok = (pred == gold)
+        ok = False
+        first_ok = False
+        item_tok = 0
+        item_wall = 0.0
+        pred = ""
+        reas = ""
+        tps = 0.0
+        attempts = 0
+        for att in range(retries + 1):
+            attempts += 1
+            temp = 0.0 if att == 0 else 0.7
+            ans, reas, tok, tps, dt = ask(url, prompt, system_prompt=system_prompt, temperature=temp)
+            pred = extract_choice(ans if ans.strip() else reas, len(opts))
+            item_tok += tok
+            item_wall += dt
+            if pred == gold:
+                ok = True
+                if att == 0:
+                    first_ok = True
+                break
+        pass1 += int(first_ok)
         correct += int(ok)
-        total_wall += dt
-        total_tok += tok
+        total_wall += item_wall
+        total_tok += item_tok
         cat = r["category"]
         by_cat.setdefault(cat, [0, 0])
         by_cat[cat][0] += int(ok)
         by_cat[cat][1] += 1
-        items.append({"idx": i, "cat": cat, "gold": gold, "pred": pred, "ok": ok, "tok": tok, "tps": round(tps, 1), "wall_s": round(dt, 2), "reas_c": len(reas)})
+        items.append({"idx": i, "cat": cat, "gold": gold, "pred": pred, "ok": ok, "pass1": first_ok, "attempts": attempts, "tok": item_tok, "tps": round(tps, 1), "wall_s": round(item_wall, 2), "reas_c": len(reas)})
         if i % 10 == 0 or i == len(rows):
-            print(f"  [MMLU-Pro STEM] {i:3d}/{len(rows)} | acc={correct}/{i} ({correct/i*100:.1f}%) | wall={total_wall:.1f}s | last={tps:.1f} t/s", flush=True)
+            print(f"  [MMLU-Pro STEM] {i:3d}/{len(rows)} | pass@1={pass1}/{i} ({pass1/i*100:.1f}%) | retry={correct}/{i} ({correct/i*100:.1f}%) | wall={total_wall:.1f}s | last={tps:.1f} t/s", flush=True)
     return {
-        "n": len(rows), "correct": correct, "acc": round(correct / len(rows) * 100, 2),
+        "n": len(rows), "pass1": pass1, "pass1_acc": round(pass1 / len(rows) * 100, 2),
+        "correct": correct, "acc": round(correct / len(rows) * 100, 2),
         "wall_s": round(total_wall, 1), "total_tok": total_tok,
         "avg_tps": round(total_tok / max(total_wall, 1e-6), 1),
         "by_cat": {k: {"ok": v[0], "n": v[1], "acc": round(v[0]/v[1]*100, 1)} for k, v in sorted(by_cat.items())},
@@ -210,18 +263,21 @@ def main():
     ap.add_argument("--url", default="http://192.168.1.50:8089")
     ap.add_argument("--gsm8k-n", type=int, default=100)
     ap.add_argument("--mmlu-n", type=int, default=100)
+    ap.add_argument("--caveman-skill", action="store_true", help="Inject JuliusBrussee/caveman skill as system prompt")
+    ap.add_argument("--retries", type=int, default=0, help="Extra sampled retries (temp=0.7) on misses")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
+    sys_prompt = CAVEMAN_SKILL_SYSTEM_PROMPT if args.caveman_skill else ""
     res = {}
     if args.gsm8k_n > 0:
-        res["gsm8k"] = run_gsm8k(args.url, args.gsm8k_n)
+        res["gsm8k"] = run_gsm8k(args.url, args.gsm8k_n, system_prompt=sys_prompt, retries=args.retries)
     if args.mmlu_n > 0:
-        res["mmlu_pro_stem"] = run_mmlu_pro_stem(args.url, args.mmlu_n)
+        res["mmlu_pro_stem"] = run_mmlu_pro_stem(args.url, args.mmlu_n, system_prompt=sys_prompt, retries=args.retries)
     args.out.write_text(json.dumps(res, indent=2), encoding="utf-8")
     print("\n=== SUMMARY ===")
     for k, v in res.items():
-        print(f"  {k:15s}: {v['correct']}/{v['n']} ({v['acc']}%) | wall={v['wall_s']}s | eff={v['avg_tps']} t/s")
+        print(f"  {k:15s}: pass@1={v['pass1']}/{v['n']} ({v['pass1_acc']}%) | retry={v['correct']}/{v['n']} ({v['acc']}%) | wall={v['wall_s']}s | eff={v['avg_tps']} t/s")
 
 
 if __name__ == "__main__":
